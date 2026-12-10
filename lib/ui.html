@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nerve Center</title>
+<style>
+  :root {
+    --bg: #f6f5f2; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6a66; --line: #e3e1db;
+    --busy: #c76a12; --idle: #2f7d4f; --parked: #4a5fa8; --loose: #a63d3d; --btn: #1d1d1b; --btn-ink: #fff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --panel: #1f1f1d; --ink: #ecebe6; --muted: #9a9892; --line: #33322f;
+      --busy: #f0a24b; --idle: #6cc28f; --parked: #93a6ee; --loose: #e27c7c; --btn: #ecebe6; --btn-ink: #151514;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Inter", sans-serif; }
+  header { position: sticky; top: 0; background: var(--bg); border-bottom: 1px solid var(--line);
+           padding: 12px 20px; display: flex; gap: 20px; align-items: baseline; flex-wrap: wrap; z-index: 1; }
+  header h1 { font-size: 20px; margin: 0; letter-spacing: .02em; }
+  .stat { color: var(--muted); }
+  .stat b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .over b { color: var(--loose); }
+  main { padding: 16px 20px 40px; display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); }
+  @media (max-width: 480px) { main { grid-template-columns: 1fr; padding: 12px 16px; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  section.focus { border-color: var(--busy); }
+  h2 { font-size: 17px; margin: 0 0 8px; display: flex; justify-content: space-between; gap: 8px; }
+  h2 small { color: var(--muted); font-weight: 400; }
+  h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 10px 0 4px; }
+  .row { display: grid; grid-template-columns: 10px 1fr auto; gap: 8px; align-items: start; padding: 6px 0; border-top: 1px solid var(--line); }
+  h3 + .row { border-top: 0; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 6px; background: var(--muted); }
+  .busy .dot { background: var(--busy); } .idle .dot { background: var(--idle); }
+  .parked .dot { background: var(--parked); } .loose .dot { background: var(--loose); }
+  .meta { color: var(--muted); font-size: 12px; }
+  .label { overflow-wrap: anywhere; }
+  .title { font-weight: 600; }
+  .done { color: var(--muted); }
+  button { background: var(--btn); color: var(--btn-ink); border: 0; border-radius: 6px; padding: 4px 10px;
+           font: inherit; font-size: 12px; cursor: pointer; white-space: nowrap; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.quiet { background: transparent; color: var(--ink); box-shadow: inset 0 0 0 1px var(--line); }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .outcomes { display: flex; gap: 6px; }
+  .outcomes[hidden] { display: none; }
+  button:focus-visible { outline: 2px solid var(--busy); outline-offset: 2px; }
+  #toast { position: fixed; bottom: 16px; right: 16px; background: var(--btn); color: var(--btn-ink);
+           padding: 8px 12px; border-radius: 8px; font-size: 12px; opacity: 0; transition: opacity .2s; max-width: 80vw; }
+  #toast.show { opacity: 1; }
+  .empty { color: var(--muted); padding: 40px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Nerve Center</h1>
+  <span class="stat" id="focus"></span>
+  <span class="stat" id="open"></span>
+  <span class="stat" id="ideas"></span>
+  <span class="stat" id="updated"></span>
+</header>
+<main id="projects"></main>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+const TOKEN = "__TOKEN__";
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const $ = id => document.getElementById(id);
+
+function row(kind, s, action, target, text, closable) {
+  const meta = kind === "live"
+    ? [s.agent, s.name, s.status, s.mode, s.repo, s.age].filter(Boolean).join(" · ")
+    : kind === "parked" ? [s.agent, "parked " + s.parked, "next: " + (s.next || "?")].join(" · ")
+    : [s.agent, s.mode, "ended " + s.ended].filter(Boolean).join(" · ");
+  const title = kind === "parked"
+    ? `<div class="title">${esc(s.thread)}</div>${s.aim ? `<div class="done">${esc(s.aim)}</div>` : ""}`
+    : `<div class="title">${esc(s.title || "(unregistered)")}</div>${s.label !== '"' + s.title + '"' ? `<div class="done">${esc(s.label)}</div>` : ""}`;
+  return `<div class="row ${kind === "live" ? esc(s.status) : kind}">
+    <span class="dot"></span>
+    <div class="label">${title}<div class="meta">${esc(meta)}</div></div>
+    <div class="actions">
+      ${action ? `<button data-action="${action}" data-target="${esc(target)}">${text}</button>` : ""}
+      ${closable ? `<button class="quiet" data-close="${esc(s.id)}" aria-expanded="false">Close…</button>
+        <span class="outcomes" hidden>${["done", "abandoned", "superseded"].map(o =>
+          `<button class="quiet" data-action="close:${o}" data-target="${esc(s.id)}">${o[0].toUpperCase() + o.slice(1)}</button>`).join("")}</span>` : ""}
+    </div>
+  </div>`;
+}
+
+function reopen() {
+  document.querySelectorAll("button[data-close]").forEach(c => {
+    const open = c.dataset.close === openClose;
+    c.setAttribute("aria-expanded", open);
+    c.nextElementSibling.hidden = !open;
+  });
+}
+
+function render(d) {
+  $("focus").innerHTML = d.focus ? `focus <b>${esc(d.focus.initiative)}</b> · ${d.focus.left}m left` : "no focus block";
+  $("open").innerHTML = `terminals <b>${d.open}</b>/${d.limit}`;
+  $("open").classList.toggle("over", d.open > d.limit);
+  $("ideas").innerHTML = d.ideas ? `untriaged ideas <b>${d.ideas}</b>` : "";
+  $("updated").textContent = "updated " + new Date().toLocaleTimeString();
+  if (!d.projects.length) { $("projects").innerHTML = `<p class="empty">Nothing open, parked or loose.</p>`; return; }
+  $("projects").innerHTML = d.projects.map(p => {
+    const live = p.live.map(s => row("live", s, s.agent === "manual" ? "" : "focus", s.id, "Focus")).join("");
+    const parked = p.parked.map(s => row("parked", s, "pickup", s.thread, "Pick up")).join("");
+    const loose = p.loose.map(s => row("loose", s, ["claude", "codex"].includes(s.agent) ? "resume" : "", s.id, "Resume", true)).join("");
+    const isFocus = d.focus && d.focus.initiative === p.initiative;
+    return `<section class="${isFocus ? "focus" : ""}">
+      <h2>${esc(p.initiative)} <small>${p.live.length} open · ${p.parked.length} parked${p.loose.length ? ` · ${p.loose.length} need closing` : ""}</small></h2>
+      ${live ? `<h3>Open</h3>${live}` : ""}${parked ? `<h3>Parked</h3>${parked}` : ""}${loose ? `<h3>Needs closing</h3>${loose}` : ""}
+    </section>`;
+  }).join("");
+  reopen();
+}
+
+let toastTimer;
+function toast(msg) {
+  $("toast").textContent = msg; $("toast").classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $("toast").classList.remove("show"), 3500);
+}
+
+async function refresh() {
+  try { render(await (await fetch("/api/state")).json()); }
+  catch { $("updated").textContent = "server not reachable"; }
+}
+
+let openClose = null;  // keep an expanded Close… open across refreshes
+document.addEventListener("click", async e => {
+  const c = e.target.closest("button[data-close]");
+  if (c) { openClose = openClose === c.dataset.close ? null : c.dataset.close; reopen(); return; }
+  const b = e.target.closest("button[data-action]");
+  if (!b) return;
+  b.disabled = true;
+  try {
+    const r = await fetch("/api/" + b.dataset.action, {method: "POST", headers: {"Content-Type": "application/json", "X-Nerve-Token": TOKEN},
+                                                       body: JSON.stringify({target: b.dataset.target})});
+    const body = await r.json();
+    toast(r.ok ? body.ok : body.error);
+  } catch { toast("server not reachable"); }
+  b.disabled = false;
+  refresh();
+});
+
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

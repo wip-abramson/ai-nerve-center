@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""nerve: CLI for the AI nerve center.
+
+  nerve board                      every open session, parked threads, sessions needing closure
+  nerve brief --mode M --done D    record the DRIVE brief for this session
+  nerve park --name T --state S --next N   hand off thread T for a new session to pick up
+  nerve debrief ...                record a debrief and close the session (promote items go to the improve log as ai)
+  nerve improve "IDEA" --from user|ai   capture a nerve-center improvement; no text lists open ones
+  nerve close --outcome O          mark this session done / abandoned / superseded
+  nerve focus [start I [--minutes N]|end]  show, start or end a time-boxed focus block
+  nerve map I [--path DIR]         map a folder (default: this repo) to initiative I
+  nerve stats [--days N]           evidence: sessions, concurrency, brief/park rates
+  nerve show [SESSION|THREAD]      print a session's note (a thread name shows its handoff)
+  nerve whoami                     this session's id
+  nerve root                       this checkout's folder (protocols/, skills/ live under it)
+  nerve ui [--open]                local control panel on 127.0.0.1:48217
+  nerve shutdown [--dry-run]       end of day: close finished and stale sessions after one y, flag the active ones
+
+Session lookup: explicit --session, agent environment variables, then parent process ancestry.
+Use nerve start/end --agent NAME for manual conversations.
+"""
+import argparse
+import collections
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+from nerve import (BLOCK_MAX, MODES_DIR, ROOT, _alive, ago, all_states, board_data, close_hint, config, shutdown_plan, settle,  # noqa: E402
+                   _hours_since, OLD_LOOSE_DAYS, OLD_PARK_DAYS,
+                   get_state, label, live_sessions, locate, log_event, modes,
+                   notes_path, now, parse_ts, put_state, agent_of, new_state, CRITERIA, parse_scores, score_value,
+                   active_block, last_block, minutes_left, start_block, end_block,
+                   map_initiative, default_map_path, valid_initiative_name,
+                   improvements, add_improvement, decide_improvement, DECISIONS, OPEN,
+                   current_session, agent_process, start_session, end_session, session_title, resume_command,
+                   close_state, evidence_sessions, retire_continued, holds_park, add_debrief,
+                   thread_named, valid_thread_name)
+
+
+def die(msg):
+    sys.exit(f"nerve: {msg}")
+
+
+def resolve(prefix=None, create=True):
+    if prefix:
+        sid, agent = prefix, None
+    else:
+        try:
+            sid, agent = current_session()
+        except ValueError as e:
+            die(str(e))
+    st = get_state(sid) or (thread_named(sid) if prefix else None)
+    if st:
+        return st
+    matches = [s for s in all_states() if s["id"].startswith(sid)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        die(f"ambiguous session prefix {sid}")
+    if prefix or not create:
+        die(f"unknown session {sid}; register it with nerve start --agent NAME")
+    return start_session(sid, os.getcwd(), agent, "cli", agent_process(agent))
+
+
+def cmd_start(a):
+    if not re_agent(a.agent):
+        die("agent must contain only lowercase letters, digits, underscores or hyphens")
+    sid = a.session or str(uuid.uuid4())
+    existing = get_state(sid)
+    if existing and not existing.get("manual"):
+        die("this is an automatically tracked session; resume it in its agent")
+    st = start_session(sid, a.cwd, a.agent, "manual", manual=True)
+    print(st["id"])
+
+
+def re_agent(name):
+    return bool(name) and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_-" for c in name)
+
+
+def cmd_end(a):
+    st = resolve(a.session, create=False)
+    if not st.get("manual") or agent_of(st) != a.agent:
+        die("end requires a manual session belonging to --agent")
+    if a.outcome and st["status"] == "parked":
+        die(f"{st['id'][:8]} is parked as thread {st.get('thread')}; --outcome would close the thread. "
+            "End without --outcome to keep the park, or close it on purpose with: nerve close --session ID")
+    if a.outcome:
+        st["status"], st["outcome"] = "closed", a.outcome
+        if a.note:
+            st["close_note"] = a.note
+        log_event("close", st["id"], agent=a.agent, outcome=a.outcome)
+        if a.outcome != "abandoned":
+            retire_continued(st)
+    end_session(st, "manual")
+    print(f"Ended {st['id'][:8]} ({st['status']})")
+
+
+def trunc(s, n):
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+# --- commands ---------------------------------------------------------------
+
+def cmd_board(a):
+    b = board_data(a.days)
+    block, groups, live = b["block"], b["groups"], b["live"]
+    focus_txt = f"{block['initiative']} · {minutes_left(block)}m left" if block else "no focus block"
+    over = " ⚠ OVER LIMIT" if len(live) > b["limit"] else ""
+    print(f"NERVE CENTER · {datetime.now():%a %d %b %H:%M} · open {len(live)}/{b['limit']}{over} · "
+          f"initiatives {len(groups)} · focus: {focus_txt} · improve: {b['ideas']} untriaged\n")
+
+    for init, rows in groups.items():
+        tag = "" if not block else ("  [focus]" if init == block["initiative"] else "  [interrupt]")
+        print(f"● {init}{tag}")
+        for d, st in rows:
+            mode = (st or {}).get("brief", {}).get("mode", "-")
+            last = ago((st or {}).get("last_prompt_at") or (st or {}).get("started_at"))
+            repo = (st or {}).get("repo") or Path(d.get("cwd", "?")).name
+            print(f"  {d['sessionId'][:8]}  {d.get('agent', 'claude'):<8} {d.get('status', '?'):<6} {mode:<8} "
+                  f"{trunc(label(st), 64):<64} {last:>4}  {repo}  → {close_hint(st)}")
+        print()
+
+    if b["parked"]:
+        print("PARKED")
+        for s in b["parked"]:
+            nxt = s.get("handoff", {}).get("next", "?")
+            name = s.get("thread") or s["id"][:8]
+            print(f"  {name:<24} {s['initiative']:<18} {ago(s.get('handoff', {}).get('parked_at')):>4}  "
+                  f"[{agent_of(s)}] {trunc(label(s), 50)}  → {trunc(nxt, 50)}\n    Pick up: \"pick up {name}\" in a new session")
+        print()
+
+    if b["loose"]:
+        print(f"NEEDS CLOSING  (ended or crashed without park or debrief, last {a.days}d)")
+        for s in b["loose"]:
+            print(f"  {s['id'][:8]}  {s['initiative']:<18} {ago(s.get('ended_at') or s.get('updated_at')):>4}  [{agent_of(s)}] {trunc(label(s), 70)}")
+        print()
+
+
+def cmd_brief(a):
+    if a.raise_ or a.raise_decision:
+        kind, _, text = (a.raise_ or "").partition(":")
+        if kind not in ("deeper", "wider", "higher") or not text.strip() or not a.raise_decision:
+            die('--raise is "deeper|wider|higher: <text>", and needs --raise-decision taken|parked|passed')
+    st = resolve(a.session)
+    if st.get("brief"):
+        st.setdefault("brief_history", []).append(st["brief"])
+    st["brief"] = {k: v for k, v in dict(mode=a.mode, title=a.title, done=a.done, intent=a.intent, context=a.context,
+                                          assume=a.assume, success=a.success, tier=a.tier, out=a.out,
+                                          **{"raise": a.raise_, "raise_decision": a.raise_decision},
+                                          set_at=now()).items() if v}
+    if a.continues:
+        old = resolve(a.continues, create=False)
+        if old["id"] != st["id"] and old["status"] in ("open", "unclosed") and old.get("handoff") and not old.get("outcome"):
+            # Parked, then reopened by a prompt or a resume.
+            if old["id"] in {d["sessionId"] for d in live_sessions()}:
+                die(f"{old.get('thread')} is open again in session {old['id'][:8]}; end that session first, or park it again there")
+            print(f"{old['id'][:8]} was reopened after it parked: its handoff may be out of date, so check it against the repo.")
+            old["status"] = "parked"
+            put_state(old)
+        if old["id"] == st["id"] or old["status"] != "parked":
+            die(f"--continues needs another parked session; {old['id'][:8]} is {old['status']}")
+        st["continues"] = old["id"]
+        if old.get("thread"):
+            st["thread"] = old["thread"]
+    put_state(st)
+    log_event("brief", st["id"], mode=a.mode, rebrief=len(st.get("brief_history", [])))
+    print(f"Brief recorded for {st['id'][:8]} → {notes_path(st)}")
+    print(f"Mode playbook: {MODES_DIR / (a.mode + '.md')}")
+
+
+def cmd_park(a):
+    st = resolve(a.session)
+    name = a.name or st.get("thread")
+    if not valid_thread_name(name):
+        die("park needs --name: a short kebab-case thread name, e.g. payments-api-auth")
+    holder = thread_named(name)
+    if holder and holder["status"] == "parked" and holder["id"] not in (st["id"], st.get("continues")):
+        die(f"thread {name} is already parked by {holder['id'][:8]}; pick it up with --continues or choose another name")
+    # The aim belongs to the thread: keep it from this session's last park or the park it continues.
+    earlier = [st] + ([get_state(st["continues"])] if st.get("continues") else [])
+    aim = a.aim or next((e["handoff"]["aim"] for e in earlier if e and e.get("thread") == name
+                         and e.get("handoff", {}).get("aim")), None)
+    if not aim and st.get("handoff", {}).get("aim") and st.get("thread") not in (None, name):
+        # A rename looks like a new thread; say so rather than drop the aim silently.
+        print(f"No aim on {name}: {st['thread']}'s aim was \"{st['handoff']['aim']}\". "
+              f"If this is a rename, park again with --aim.")
+    if (st.get("handoff") or st.get("continues")) and st.get("thread") not in (None, name):
+        # A second thread from the same session gets its own record, so the first handoff (or the park
+        # this session continues) survives.
+        first, src = st["thread"], st
+        if holds_park(src):
+            src["status"] = "parked"
+            put_state(src)
+        else:
+            print(f"Session {src['id'][:8]} still holds {first} and is {src['status']}: park or close it too.")
+        st = {**new_state(str(uuid.uuid4()), st["cwd"], agent_of(st)), "split_from": st["id"],
+              **({"brief": st["brief"]} if st.get("brief") else {})}
+        print(f"This session holds {first}; {name} gets its own record.")
+    st["thread"] = name
+    st["handoff"] = {k: v for k, v in dict(aim=aim, state=a.state, next=a.next, questions=a.questions,
+                                            parked_at=now()).items() if v}
+    st["status"] = "parked"
+    for stale in ("resumed_from", "outcome", "close_note"):
+        st.pop(stale, None)
+    put_state(st)
+    log_event("park", st["id"])
+    retire_continued(st)
+    print(f"Parked thread {name} → {notes_path(st)}\nPick up in a new session: \"pick up {name}\"")
+    if st.get("brief", {}).get("done"):
+        print(f"This session's Done was \"{st['brief']['done']}\": the chunk just worked on, not the next one. "
+              "Check the aim and next action say where the thread goes now; pickup briefs a fresh Done.")
+
+
+def cmd_debrief(a):
+    st = resolve(a.session)
+    try:
+        scores = parse_scores(a.score, a.user_score)
+    except ValueError as e:
+        die(str(e))
+    add_debrief(st, {k: v for k, v in dict(worked=a.worked, steer=a.steer, missing=a.missing, oneshot=a.oneshot,
+                                            promote=a.promote, rating=a.rating, scores=scores, raise_result=a.raise_result,
+                                            scale=5 if scores else None,
+                                            at=now()).items() if v})
+    keep = holds_park(st) and not a.outcome
+    if keep:
+        st["status"] = "parked"
+        if a.note:
+            st["close_note"] = a.note
+    put_state(st)
+    for p in a.promote or []:
+        add_improvement(p, "ai", st["id"], st["initiative"])
+    log_event("debrief", st["id"], rating=a.rating, promoted=len(a.promote or []))
+    print(f"Debrief recorded → {notes_path(st)}" + (f"; {len(a.promote)} item(s) → nerve improve" if a.promote else ""))
+    if keep:
+        print(f"Still parked as {st['thread']}. If the thread is finished: nerve close --outcome done")
+        return
+    close_session(st, a.outcome or (st.get("outcome") if st["status"] == "closed" else None) or "done", a.note)
+
+
+def cmd_improve(a):
+    if a.decide:
+        item = decide_improvement(a.decide[0], a.decide[1], a.note)
+        print(f"{item['id']} → {item['status']}" + (f": {a.note}" if a.note else ""))
+        return
+    if a.text:
+        if not a.source:
+            die("say who the idea comes from: --from user (the human raised it) or --from ai (an agent's recommendation)")
+        if a.session:
+            st = resolve(a.session, create=False)
+            sid, initiative = st["id"], st["initiative"]
+        else:
+            try:
+                sid = current_session()[0]
+            except ValueError:
+                sid = None  # a human at a plain terminal
+            st = get_state(sid) if sid else None
+            initiative = st["initiative"] if st else locate(os.getcwd())[0]
+        item = add_improvement(a.text, a.source, sid, initiative)
+        print(f"Captured {item['id']} (from {a.source}, {initiative}). Build it in a nerve-center session; "
+              f"list with: nerve improve")
+        return
+    items = [i for i in improvements() if a.all or i["status"] in OPEN]
+    if not items:
+        print("No open improvements." if not a.all else "No improvements captured yet.")
+    for i in items:
+        where = i.get("initiative") or "-"
+        sid = (i.get("session") or "-")[:8]
+        print(f"{i['id']}  {i['from']:<4} {i['status']:<8} {ago(i['ts']):>4}  {where:<22} {sid}  {i['text']}")
+        if i.get("note"):
+            print(f"        ↳ {i['note']}")
+
+
+def close_session(st, outcome, note=None):
+    close_state(st, outcome, note)
+    print(f"Closed {st['id'][:8]} ({outcome})")
+
+
+def cmd_close(a):
+    close_session(resolve(a.session), a.outcome, a.note)
+
+
+def cmd_focus(a):
+    known = sorted(config()["initiatives"])
+    if a.action == "start":
+        if len(a.names) != 1:
+            die("focus start INITIATIVE [--minutes N]: one initiative per block")
+        if a.names[0] not in known:
+            die(f"unknown initiative {a.names[0]}; known: {', '.join(known)}. Map a folder first: nerve map NAME --path DIR")
+        if not 1 <= a.minutes <= BLOCK_MAX:
+            die(f"--minutes must be between 1 and {BLOCK_MAX}")
+        start_block(a.names[0], a.minutes)
+    elif a.action == "end":
+        if not end_block():
+            print("no focus block running")
+    block, last = active_block(), last_block()
+    if block:
+        print(f"focus block: {block['initiative']} · started {parse_ts(block['started_at']).astimezone():%H:%M} · "
+              f"{minutes_left(block)}m of {block['minutes']}m left")
+    else:
+        was = f" (last: {last['initiative']}, ended {ago(last.get('ended_at') or last['ends_at'])} ago)" if last else ""
+        print(f"no focus block{was}. Start one: nerve focus start INITIATIVE [--minutes N]")
+    print("known initiatives: " + ", ".join(known))
+
+
+def cmd_map(a):
+    if not valid_initiative_name(a.initiative):
+        die("initiative must be lowercase letters, digits, dots or hyphens, e.g. my-project")
+    path = os.path.realpath(os.path.expanduser(a.path or default_map_path(os.getcwd())))
+    if not os.path.isdir(path):
+        die(f"not a directory: {path}")
+    moved = map_initiative(a.initiative, path)
+    print(f"Mapped {path} → {a.initiative}; re-filed {moved} session(s)")
+
+
+def cmd_stats(a):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=a.days)).timestamp()
+    sessions, hours = evidence_sessions(cutoff)
+    print(f"EVIDENCE · last {a.days} days (Claude + Codex histories, Codex thread metadata, ledger)\n")
+    byday = collections.defaultdict(list)
+    for s in sessions.values():
+        byday[date.fromtimestamp(s["first"])].append(s)
+    print(f"sessions {len(sessions)} · prompts {sum(s['prompts'] for s in sessions.values())} · "
+          f"initiatives {len({locate(s['project'])[0] for s in sessions.values() if s['project']})}")
+    print("\nagent          sessions  prompts")
+    for agent in sorted({s["agent"] for s in sessions.values()}):
+        rows = [s for s in sessions.values() if s["agent"] == agent]
+        print(f"{agent:<14} {len(rows):>8}  {sum(s['prompts'] for s in rows):>7}")
+    if hours:
+        peak = max(hours.items(), key=lambda kv: len(kv[1]))
+        print(f"peak hourly activity: {len(peak[1])} sessions active in one hour "
+              f"({datetime.fromtimestamp(peak[0] * 3600):%a %d %b %H:00})")
+    print("\nday         sessions  initiatives")
+    for d in sorted(byday):
+        inits = {locate(s["project"])[0] for s in byday[d] if s["project"]}
+        print(f"{d}  {len(byday[d]):>8}  {len(inits):>3}  {'▇' * len(byday[d])}")
+
+    ledger = [s for s in all_states() if not s.get("split_from") and (parse_ts(s["started_at"]).timestamp()) >= cutoff]
+    if ledger:
+        n = len(ledger)
+        substantive = [s for s in ledger if s.get("prompts", 0) >= 3 or s.get("brief")]
+        pct = lambda xs, base: f"{100 * len(xs) // max(len(base), 1)}%"  # noqa: E731
+        briefed = [s for s in substantive if s.get("brief")]
+        ended = [s for s in ledger if s["status"] in ("parked", "closed", "unclosed") and not s.get("auto_closed")]
+        print(f"\nLEDGER · {n} registered sessions, {len(substantive)} substantive (≥3 prompts or briefed)")
+        print(f"  briefed:        {pct(briefed, substantive)} of substantive")
+        print(f"  with intent:    {pct([s for s in briefed if s['brief'].get('intent')], briefed)} of briefed")
+        raises = [b for s in ledger for b in [*s.get("brief_history", []), s.get("brief") or {}] if b.get("raise")]
+        if raises:
+            for kind in ("all", "deeper", "wider", "higher"):
+                rs = [b for b in raises if kind == "all" or b["raise"].startswith(kind + ":")]
+                if rs:
+                    rc = collections.Counter(b["raise_decision"] for b in rs)
+                    print(f"  raises {kind + ':':<9}" + ", ".join(f"{d} {rc[d]}" for d in ("taken", "parked", "passed")))
+        print(f"  re-briefed:     {sum(1 for s in ledger if s.get('brief_history'))}")
+        print(f"  ended cleanly:  {pct([s for s in ended if s['status'] != 'unclosed'], ended)} "
+              f"(parked or closed vs. left unclosed)")
+        print(f"  debriefed:      {sum(1 for s in ledger if s.get('debrief'))}")
+        ratings = [int(s['debrief']['rating']) for s in ledger if s.get('debrief', {}).get('rating')]
+        if ratings:
+            print(f"  worth-it avg:   {sum(ratings) / len(ratings):.1f} / 5")
+        scored = [s["debrief"] for s in ledger if s.get("debrief", {}).get("scores")]
+        if scored:
+            print(f"  scores (1-5, user's where given; {len(scored)} sessions):")
+            for key, name in CRITERIA.items():
+                es = [(d, d["scores"][key]) for d in scored if key in d["scores"]]
+                if es:
+                    final = [score_value(d, e.get("user", e.get("ai"))) for d, e in es]
+                    split = sum(1 for _, e in es if "user" in e and "ai" in e and e["user"] != e["ai"])
+                    print(f"    {key} {name:<30} {sum(final) / len(final):.1f}  (n={len(es)}"
+                          + (f", AI/user differ {split}" if split else "") + ")")
+        mc = collections.Counter(s["brief"]["mode"] for s in briefed)
+        first = collections.Counter((s.get("brief_history") or [s["brief"]])[0]["mode"] for s in briefed)
+        if mc:
+            print("  first brief:    " + ", ".join(f"{m} {c}" for m, c in first.most_common()))
+            print("  modes:          " + ", ".join(f"{m} {c}" for m, c in mc.most_common()))
+
+
+def cmd_show(a):
+    st = resolve(a.session, create=False)
+    p = notes_path(st)
+    print(p.read_text() if p.exists() else json.dumps(st, indent=2))
+
+
+def cmd_ui(a):
+    import ui
+    if a.background or a.stop:
+        print(ui.background(a.port, Path(__file__).resolve()) if a.background else ui.stop())
+        return
+    if a.open:
+        import threading, webbrowser
+        threading.Timer(0.5, webbrowser.open, [f"http://127.0.0.1:{a.port}/"]).start()
+    ui.serve(a.port)
+
+
+CLOSE_WINDOW = """on run argv
+  tell application "Terminal"
+    repeat with w in windows
+      if (count of tabs of w) is 1 and tty of tab 1 of w is item 1 of argv then
+        close w
+        return "ok"
+      end if
+    end repeat
+  end tell
+  return "missing"
+end run"""
+
+
+def stop_and_close(sessions, wait=20):
+    """Stop each Claude process, record its end, close its Terminal window. Returns those still running."""
+    for d in sessions:
+        try:
+            os.kill(d["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.time() + wait
+    while time.time() < deadline and any(_alive(d["pid"]) for d in sessions):
+        time.sleep(0.2)
+    stuck = [d for d in sessions if _alive(d["pid"])]
+    for d in sessions:
+        if d in stuck:
+            continue
+        st = get_state(d["sessionId"])
+        if st and not st.get("ended_at"):  # Claude's own SessionEnd hook usually gets there first
+            end_session(st, "shutdown")
+        # ponytail: closes one-tab windows only; a tab among others is left at its shell prompt
+        subprocess.run(["osascript", "-e", CLOSE_WINDOW, d["tty"]], capture_output=True, timeout=10)
+    return stuck
+
+
+def cmd_shutdown(a):
+    try:
+        me = current_session()[0]
+    except ValueError:
+        me = None
+    close, flag = shutdown_plan(me)
+    b = board_data()
+    old = [s for s in b["loose"] if _hours_since(parse_ts(s.get("ended_at") or s.get("updated_at"))) >= OLD_LOOSE_DAYS * 24]
+    old_parks = [s for s in b["parked"] if _hours_since(parse_ts(s.get("handoff", {}).get("parked_at"))) >= OLD_PARK_DAYS * 24]
+    name = lambda d: trunc(session_title(get_state(d["sessionId"]) or {"id": d["sessionId"]}), 48)
+    age = lambda h: f"{int(h / 24)}d" if h >= 48 else f"{int(h)}h" if h >= 1 else f"{int(h * 60)}m"
+    if close:
+        print(f"Finished or stale, closing ({len(close)}):")
+        for d in close:
+            print(f"  {name(d):<48} {age(d['hours']):>4}  {d['why']}")
+    if flag:
+        print(f"Still active, yours to handle ({len(flag)}):")
+        for d in flag:
+            print(f"  {name(d):<48} {age(d['hours']):>4}  {d['why']}")
+    if old:
+        print(f"NEEDS CLOSING entries over {OLD_LOOSE_DAYS} day old, clearing: {len(old)}")
+    if old_parks:
+        print(f"Parked {OLD_PARK_DAYS}+ days, keep or drop (drop: nerve close --outcome abandoned --session ID):")
+        for s in old_parks:
+            print(f"  {s.get('thread') or s['id'][:8]:<48} {ago(s['handoff'].get('parked_at')):>4}  {s['id'][:8]}")
+    if a.dry_run or not (close or old):
+        return
+    try:
+        ok = input(f"Close {len(close)} terminals and clear {len(old)} old entries? [y/N] ").strip().lower() == "y"
+    except EOFError:
+        ok = False
+    if not ok:
+        print("Nothing closed.")
+        return
+    stuck = stop_and_close(close)
+    ended = [s for s in (get_state(d["sessionId"]) for d in close if d not in stuck) if s and s["status"] == "unclosed"]
+    how = collections.Counter(settle(s) for s in ended + old)
+    print(f"Closed {len(close) - len(stuck)} terminals." + (f" Settled {sum(how.values())} without a debrief: "
+          + ", ".join(f"{n} {k}" for k, n in how.items()) + "." if how else ""))
+    for d in stuck:
+        print(f"Still running, left open: {name(d)}")
+
+
+def cmd_whoami(a):
+    st = resolve(a.session)
+    print(f"{st['id']}  {agent_of(st)}  {st['initiative']} / {st['repo']}  status {st['status']}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="nerve", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    b = sub.add_parser("start", help="register or resume a manual conversation; prints its ID")
+    b.add_argument("--agent", required=True, help="e.g. manual, chatgpt, gemini")
+    b.add_argument("--session", help="full ID to resume (default: generate UUID)")
+    b.add_argument("--cwd", default=os.getcwd())
+    b.set_defaults(fn=cmd_start)
+
+    b = sub.add_parser("end", help="end a manual conversation; without an outcome it needs closure")
+    b.add_argument("--agent", required=True)
+    b.add_argument("--session", required=True)
+    b.add_argument("--outcome", choices=["done", "abandoned", "superseded"])
+    b.add_argument("--note")
+    b.set_defaults(fn=cmd_end)
+
+    b = sub.add_parser("board")
+    b.add_argument("--days", type=int, default=14)
+    b.set_defaults(fn=cmd_board)
+
+    b = sub.add_parser("brief")
+    b.add_argument("--mode", required=True, choices=modes())
+    b.add_argument("--done", required=True)
+    b.add_argument("--title", help="3-6 words naming what is being worked on (shown in nerve ui)")
+    b.add_argument("--intent", help="the goal beyond the goal")
+    b.add_argument("--raise", dest="raise_", help='the raise offered, as "deeper|wider|higher: <text>"')
+    b.add_argument("--raise-decision", choices=["taken", "parked", "passed"])
+    b.add_argument("--context")
+    b.add_argument("--assume", action="append")
+    b.add_argument("--success", action="append")
+    b.add_argument("--tier", choices=["T0", "T1", "T2", "T3"])
+    b.add_argument("--out", help="out of scope")
+    b.add_argument("--continues", help="parked thread (name or id) this picks up; it is superseded when this one parks or closes")
+    b.set_defaults(fn=cmd_brief)
+
+    b = sub.add_parser("park")
+    b.add_argument("--state", required=True)
+    b.add_argument("--next", required=True)
+    b.add_argument("--aim", help="who the thread serves and why (inherited when continuing a thread)")
+    b.add_argument("--questions", action="append")
+    b.add_argument("--name", help="kebab-case thread name (inherited when continuing a thread)")
+    b.set_defaults(fn=cmd_park)
+
+    b = sub.add_parser("debrief")
+    for f in ("worked", "steer", "missing", "oneshot"):
+        b.add_argument(f"--{f}")
+    b.add_argument("--promote", action="append")
+    b.add_argument("--raise-result", help="if a raise was taken: what it caught or changed, or 'nothing'")
+    b.add_argument("--rating", choices=list("12345"))
+    b.add_argument("--score", action="append", help="AI score ID=1-5:evidence (protocols/rating.md)")
+    b.add_argument("--user-score", action="append", help="the user's correction ID=1-5")
+    b.add_argument("--outcome", choices=["done", "abandoned", "superseded"],
+                   help="how the session closes (default: done; a session parked in this conversation stays parked)")
+    b.add_argument("--note", help="close note, e.g. what was left uncommitted and why")
+    b.set_defaults(fn=cmd_debrief)
+
+    b = sub.add_parser("improve", help="capture a nerve-center improvement idea; no text lists open ones")
+    b.add_argument("text", nargs="?", help="the idea, in one sentence")
+    b.add_argument("--from", dest="source", choices=["user", "ai"],
+                   help="user: the human raised it; ai: an agent's recommendation")
+    b.add_argument("--all", action="store_true", help="list decided items too")
+    b.add_argument("--decide", nargs=2, metavar=("ID", "STATUS"), help=f"STATUS: {', '.join(DECISIONS)}")
+    b.add_argument("--note", help="with --decide: where it went, or why")
+    b.add_argument("--session", help="session id or prefix (default: current, if any)")
+    b.set_defaults(fn=cmd_improve)
+
+    b = sub.add_parser("close")
+    b.add_argument("--outcome", required=True, choices=["done", "abandoned", "superseded"])
+    b.add_argument("--note")
+    b.set_defaults(fn=cmd_close)
+
+    b = sub.add_parser("focus", help="show, start or end a time-boxed focus block on one initiative")
+    b.add_argument("action", nargs="?", choices=["show", "start", "end"], default="show")
+    b.add_argument("names", nargs="*")
+    b.add_argument("--minutes", type=int, default=BLOCK_MAX, help=f"block length, at most {BLOCK_MAX}")
+    b.set_defaults(fn=cmd_focus)
+
+    b = sub.add_parser("map", help="map a folder to an initiative and re-file past sessions under it")
+    b.add_argument("initiative")
+    b.add_argument("--path", help="folder to map (default: this repo's root)")
+    b.set_defaults(fn=cmd_map)
+
+    b = sub.add_parser("stats")
+    b.add_argument("--days", type=int, default=14)
+    b.set_defaults(fn=cmd_stats)
+
+    b = sub.add_parser("show")
+    b.add_argument("session", nargs="?")
+    b.set_defaults(fn=cmd_show)
+
+    sub.add_parser("whoami").set_defaults(fn=cmd_whoami)
+    sub.add_parser("root").set_defaults(fn=lambda a: print(ROOT))
+
+    b = sub.add_parser("ui", help="local control panel: sessions, parked threads, focus; actions open Terminal tabs")
+    b.add_argument("--port", type=int, default=48217)
+    b.add_argument("--open", action="store_true", help="open it in the browser")
+    b.add_argument("--background", action="store_true", help="keep it running: a launchd agent, started at login")
+    b.add_argument("--stop", action="store_true", help="stop and remove the background agent")
+    b.set_defaults(fn=cmd_ui)
+
+    b = sub.add_parser("shutdown", help="close finished and stale sessions after one y, flag the active ones, clear old board entries")
+    b.add_argument("--dry-run", action="store_true", help="list what would close and what is kept, then stop")
+    b.set_defaults(fn=cmd_shutdown)
+
+    for name, sp in sub.choices.items():
+        if name in ("brief", "park", "debrief", "close", "whoami"):
+            sp.add_argument("--session", help="session id or prefix (default: current)")
+    a = p.parse_args()
+    a.session = getattr(a, "session", None)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ValueError as e:
+        die(str(e))

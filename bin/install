@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Wire local agents to this checkout, backing up every changed global path first."""
+import argparse
+import json
+import re
+import shlex
+import shutil
+import sys
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HOME = Path.home()
+sys.path.insert(0, str(ROOT / "lib"))
+from nerve import GLOBAL, codex_instructions  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    writes, links = {}, {}
+    for agent, relative in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json")):
+        path = HOME / relative
+        data = json.loads(path.read_text()) if path.exists() else {}
+        hooks = data.setdefault("hooks", {})
+        # Codex hooks don't see file edits, so only Claude gets PostToolUse.
+        events = ("SessionStart", "UserPromptSubmit", "SessionEnd") + (("PostToolUse",) if agent == "claude" else ())
+        for event in events:
+            groups = hooks.setdefault(event, [])
+            # Replace only this checkout's hook; preserve unrelated handlers and matchers.
+            for group in groups:
+                group["hooks"] = [h for h in group.get("hooks", [])
+                                  if str(ROOT / "hooks/nerve.py") not in h.get("command", "")]
+            groups[:] = [g for g in groups if g.get("hooks")]
+            matcher = {"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash"} if event == "PostToolUse" else {}
+            groups.append({**matcher, "hooks": [{"type": "command", "command":
+                f"python3 {shlex.quote(str(ROOT / 'hooks/nerve.py'))} --agent {agent} || true",
+                "timeout": 5}]})
+        writes[path] = json.dumps(data, indent=2) + "\n"
+
+    path = HOME / ".claude/CLAUDE.md"
+    content = path.read_text() if path.exists() else ""
+    directive = "@" + str(ROOT / "protocols/global.md")
+    if directive not in content.splitlines():
+        content = content.rstrip() + "\n" + directive + "\n"
+    writes[path] = content
+
+    path = HOME / ".codex/config.toml"
+    content = path.read_text() if path.exists() else ""
+    data = tomllib.loads(content)
+    roots = data.get("sandbox_workspace_write", {}).get("writable_roots", [])
+    if str(ROOT) not in roots:
+        roots = [*roots, str(ROOT)]
+        value = "writable_roots = " + json.dumps(roots) + "\n"
+        table = re.search(r"(?m)^\[sandbox_workspace_write\][ \t]*(?:#.*)?$", content)
+        if table:
+            start = table.end() + 1
+            following = re.search(r"(?m)^\[", content[start:])
+            end = start + following.start() if following else len(content)
+            body = content[start:end]
+            if "writable_roots" in data.get("sandbox_workspace_write", {}):
+                body, count = re.subn(r"(?ms)^writable_roots\s*=\s*\[.*?\][ \t]*(?:#[^\n]*)?\n?", value, body, count=1)
+                if not count:
+                    raise SystemExit("Cannot safely edit writable_roots; configuration unchanged")
+            else:
+                body = value + body
+            content = content[:start] + body + content[end:]
+        else:
+            content = content.rstrip() + "\n\n[sandbox_workspace_write]\n" + value
+    assert tomllib.loads(content)["sandbox_workspace_write"]["writable_roots"] == roots
+    writes[path] = content
+
+    path = HOME / ".codex/AGENTS.md"
+    if path.is_symlink() and path.resolve() != GLOBAL.resolve():
+        raise SystemExit(f"Refusing to replace unrelated content at {path}")
+    # Earlier installs linked this to global.md; a link lets Codex write through and clobber it.
+    writes[path] = codex_instructions("" if path.is_symlink() else path.read_text() if path.exists() else "")
+
+    links[HOME / ".local/bin/nerve"] = ROOT / "bin/nerve"
+    for name in ("drive", "park", "pickup", "debrief", "board", "scout"):
+        for directory in (".claude/skills", ".agents/skills"):
+            links[HOME / directory / name] = ROOT / "skills" / name
+    for path, target in links.items():
+        if (path.exists() or path.is_symlink()) and path.resolve() != target.resolve():
+            raise SystemExit(f"Refusing to replace unrelated content at {path}")
+
+    writes = {p: s for p, s in writes.items() if p.is_symlink() or not p.exists() or p.read_text() != s}
+    links = {p: t for p, t in links.items() if not p.is_symlink()}
+    paths = [*writes, *links]
+    if not paths:
+        print("Already installed")
+        return
+    for path in paths:
+        print(f"{'Write' if path in writes else 'Link'} {path}")
+    if args.dry_run:
+        return
+    backup = HOME / ".local/state/ai-nerve-center/backups" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup.mkdir(parents=True)
+    manifest = []
+    # Complete all backups before making any configuration changes.
+    for path in paths:
+        relative = path.relative_to(HOME)
+        entry = {"path": str(path), "existed": path.exists() or path.is_symlink()}
+        if entry["existed"]:
+            dest = backup / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, dest, follow_symlinks=False)
+            entry["backup"] = str(dest)
+        manifest.append(entry)
+    (backup / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    for path, content in writes.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink():
+            path.unlink()
+        path.write_text(content)
+    for path, target in links.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+    print(f"Backups and rollback inventory: {backup}")
+    print("In Codex, use /hooks to review and trust the new hooks once. Start a fresh session to load wiring.")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,11 @@
+{
+  "session_limit": 5,
+  "initiatives": {
+    "ai-nerve-center": ["~/path/to/this/checkout"],
+    "my-project": ["~/code/my-project"],
+    "personal": ["~/personal"]
+  },
+  "notes": {
+    "~/code/my-project": "Do branch work in a git worktree; the main checkout stays on main."
+  }
+}
